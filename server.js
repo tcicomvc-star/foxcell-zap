@@ -4,7 +4,9 @@ import makeWASocket, {
     useMultiFileAuthState,
     DisconnectReason,
     fetchLatestBaileysVersion,
-    Browsers
+    Browsers,
+    makeCacheableSignalKeyStore,
+    proto
 } from "@whiskeysockets/baileys";
 import QRCode from "qrcode";
 import axios from "axios";
@@ -203,9 +205,13 @@ async function iniciarWhatsApp() {
             version,
             logger,
             printQRInTerminal: false,
-            auth: state,
-            browser: Browsers.ubuntu("Chrome"),
+            auth: {
+                creds: state.creds,
+                keys: makeCacheableSignalKeyStore(state.keys, logger)
+            },
+            browser: Browsers.macOS("Desktop"),
             syncFullHistory: false,
+            generateHighQualityLinkPreview: true,
             connectTimeoutMs: 60000,
             defaultQueryTimeoutMs: 0,
             keepAliveIntervalMs: 25000,
@@ -214,9 +220,7 @@ async function iniciarWhatsApp() {
                 if (key && key.id && recentMessagesStore.has(key.id)) {
                     return recentMessagesStore.get(key.id);
                 }
-                return {
-                    conversation: "FoxCell Assistência Técnica"
-                };
+                return proto.Message.fromObject({});
             }
         });
 
@@ -281,6 +285,15 @@ async function iniciarWhatsApp() {
 
             for (const msg of messages) {
                 if (!msg.message) continue;
+
+                // Armazena no store para atender retries/re-keys criptográficos do WhatsApp com 100% de precisão
+                if (msg.key && msg.key.id) {
+                    recentMessagesStore.set(msg.key.id, msg.message);
+                    if (recentMessagesStore.size > 1000) {
+                        const firstKey = recentMessagesStore.keys().next().value;
+                        recentMessagesStore.delete(firstKey);
+                    }
+                }
 
                 const remoteJid = msg.key.remoteJid;
                 if (!remoteJid || remoteJid.includes("@g.us") || remoteJid === "status@broadcast") {
@@ -506,7 +519,7 @@ app.post("/send-text", async (req, res) => {
 
             if (sent.message) {
                 recentMessagesStore.set(sent.key.id, sent.message);
-                if (recentMessagesStore.size > 300) {
+                if (recentMessagesStore.size > 1000) {
                     const firstKey = recentMessagesStore.keys().next().value;
                     recentMessagesStore.delete(firstKey);
                 }
@@ -573,7 +586,7 @@ app.post("/send-image", async (req, res) => {
 
             if (sent.message) {
                 recentMessagesStore.set(sent.key.id, sent.message);
-                if (recentMessagesStore.size > 300) {
+                if (recentMessagesStore.size > 1000) {
                     const firstKey = recentMessagesStore.keys().next().value;
                     recentMessagesStore.delete(firstKey);
                 }
@@ -591,22 +604,42 @@ app.post("/send-image", async (req, res) => {
 // 6. Pausar / Despausar Manualmente um Cliente
 app.post("/pause-chat", (req, res) => {
     const { phone, jid, hours = 2 } = req.body;
-    const target = jid || phone;
-    if (target) {
-        humanPausedUntil.set(target, Date.now() + hours * 3600 * 1000);
-        return res.json({ sucesso: true, mensagem: `Chat pausado por ${hours} horas` });
+    const raw = String(phone || jid || "").replace(/\D/g, "");
+    if (!raw && !jid) {
+        return res.status(400).json({ sucesso: false, erro: "Telefone ou JID obrigatório" });
     }
-    res.status(400).json({ sucesso: false, erro: "Telefone ou JID obrigatório" });
+    const until = Date.now() + hours * 3600 * 1000;
+    if (jid) humanPausedUntil.set(jid, until);
+    if (phone) humanPausedUntil.set(phone, until);
+    if (raw) {
+        humanPausedUntil.set(raw, until);
+        humanPausedUntil.set(`${raw}@s.whatsapp.net`, until);
+    }
+    return res.json({ sucesso: true, mensagem: `Chat pausado por ${hours} horas` });
 });
 
 app.post("/unpause-chat", (req, res) => {
     const { phone, jid } = req.body;
-    const target = jid || phone;
-    if (target) {
-        humanPausedUntil.delete(target);
-        return res.json({ sucesso: true, mensagem: "Chat despausado" });
+    const raw = String(phone || jid || "").replace(/\D/g, "");
+    if (!raw && !jid) {
+        return res.status(400).json({ sucesso: false, erro: "Telefone ou JID obrigatório" });
     }
-    res.status(400).json({ sucesso: false, erro: "Telefone ou JID obrigatório" });
+
+    if (jid) humanPausedUntil.delete(jid);
+    if (phone) humanPausedUntil.delete(phone);
+    if (raw) {
+        humanPausedUntil.delete(raw);
+        humanPausedUntil.delete(`${raw}@s.whatsapp.net`);
+        const ultimos8 = raw.slice(-8);
+        for (const key of Array.from(humanPausedUntil.keys())) {
+            const keyDigits = key.replace(/\D/g, "");
+            if (keyDigits.endsWith(ultimos8) || raw.endsWith(keyDigits.slice(-8))) {
+                humanPausedUntil.delete(key);
+            }
+        }
+    }
+
+    return res.json({ sucesso: true, mensagem: "Chat despausado" });
 });
 
 // 7. Desconectar
