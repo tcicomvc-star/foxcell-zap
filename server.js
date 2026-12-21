@@ -20,6 +20,7 @@ app.use(express.json({ limit: "50mb" }));
 app.use(express.urlencoded({ limit: "50mb", extended: true }));
 
 const PORT = process.env.PORT || 3000;
+const VERSAO_SERVER = "2.2.0-fix-badrequest";
 const WEBHOOK_URL = process.env.WEBHOOK_URL || "https://www.avenda.online/sistema/api/whatsapp_ia.php";
 const AUTH_FOLDER = "./auth_info_baileys";
 
@@ -27,10 +28,22 @@ let sock = null;
 let currentQrCodeBase64 = null;
 let connectionStatus = "desconectado"; // "desconectado" | "aguardando_qrcode" | "conectado"
 let connectedNumber = null;
+let waWebVersion = null;
 let reconnectTimeout = null;
 let isStarting = false;
 
-const logger = pino({ level: "silent" });
+const logger = pino({ level: "warn" });
+
+function getBaileysInstalledVersion() {
+    try {
+        const pkgPath = path.resolve("node_modules/@whiskeysockets/baileys/package.json");
+        if (fs.existsSync(pkgPath)) {
+            const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf-8"));
+            return pkg.version || "desconhecida";
+        }
+    } catch (e) {}
+    return "desconhecida";
+}
 
 const SYNC_URL = process.env.SYNC_URL || "https://www.avenda.online/sistema/api/whatsapp_auth_sync.php";
 let syncTimeout = null;
@@ -112,8 +125,11 @@ async function limparSessao() {
         if (fs.existsSync(AUTH_FOLDER)) {
             fs.rmSync(AUTH_FOLDER, { recursive: true, force: true });
         }
-        await axios.post(SYNC_URL, { action: "limpar" }, { timeout: 10000 });
-    } catch (e) {}
+        const sep = SYNC_URL.includes("?") ? "&" : "?";
+        await axios.post(`${SYNC_URL}${sep}acao=limpar`, { action: "limpar", acao: "limpar" }, { timeout: 10000 });
+    } catch (e) {
+        console.error("[FOXCELL] Aviso ao limpar sessão remota:", e.message);
+    }
     connectionStatus = "desconectado";
     currentQrCodeBase64 = null;
     connectedNumber = null;
@@ -209,6 +225,8 @@ async function iniciarWhatsApp() {
 
         const { state, saveCreds } = await useMultiFileAuthState(AUTH_FOLDER);
         const { version } = await fetchLatestBaileysVersion();
+        waWebVersion = version;
+        console.log(`[FOXCELL] Iniciando Baileys v${getBaileysInstalledVersion()} (WA Web ${Array.isArray(version) ? version.join('.') : version})`);
 
         sock = makeWASocket({
             version,
@@ -222,7 +240,7 @@ async function iniciarWhatsApp() {
             syncFullHistory: false,
             generateHighQualityLinkPreview: false,
             connectTimeoutMs: 60000,
-            defaultQueryTimeoutMs: 0,
+            defaultQueryTimeoutMs: 60000,
             keepAliveIntervalMs: 25000,
             msgRetryCounterCache,
             getMessage: async (key) => {
@@ -441,11 +459,46 @@ async function iniciarWhatsApp() {
 app.get("/", (req, res) => {
     res.json({
         app: "FoxCell WhatsApp Baileys Microservice",
+        versao: VERSAO_SERVER,
+        baileys: getBaileysInstalledVersion(),
+        waVersion: Array.isArray(waWebVersion) ? waWebVersion.join(".") : waWebVersion,
         status: connectionStatus,
         numero: connectedNumber,
         pausasAtivas: humanPausedUntil.size,
         timestamp: new Date().toISOString()
     });
+});
+
+// 1b. Diagnóstico Seguro (NÃO envia mensagem)
+app.get("/diagnostico", async (req, res) => {
+    const phone = String(req.query.phone || "").trim();
+    const info = {
+        versao_server: VERSAO_SERVER,
+        baileys_version: getBaileysInstalledVersion(),
+        wa_version: Array.isArray(waWebVersion) ? waWebVersion.join(".") : waWebVersion,
+        node_version: process.version,
+        conectado: connectionStatus === "conectado",
+        status: connectionStatus,
+        numero_conectado: connectedNumber,
+        has_auth_folder: fs.existsSync(AUTH_FOLDER),
+        auth_files_count: fs.existsSync(AUTH_FOLDER) ? fs.readdirSync(AUTH_FOLDER).length : 0,
+        timestamp: new Date().toISOString()
+    };
+
+    if (phone && sock && connectionStatus === "conectado") {
+        try {
+            const jid = await resolverJidValido(phone);
+            const clean = phone.replace(/\D/g, "");
+            const onWa = await sock.onWhatsApp(clean.length <= 11 ? "55" + clean : clean);
+            info.teste_phone = phone;
+            info.jid_resolvido = jid;
+            info.on_whatsapp = onWa;
+        } catch (err) {
+            info.teste_erro = err.message;
+        }
+    }
+
+    res.json(info);
 });
 
 // 2. Status da Conexao
@@ -488,6 +541,42 @@ app.get("/qrcode", (req, res) => {
     });
 });
 
+// Monta lista única de JIDs candidatos para evitar falha por 9º dígito ou @lid incompatível
+function gerarJidsCandidatos(target, jidResolvido) {
+    const lista = [];
+    const add = (v) => { if (v && !lista.includes(v)) lista.push(v); };
+
+    add(jidResolvido);
+
+    let clean = String(target || "").replace(/@.*$/, "").replace(/\D/g, "");
+    while (clean.length > 11 && clean.startsWith("0")) clean = clean.slice(1);
+    if (clean.startsWith("550") && clean.length >= 13) clean = "55" + clean.slice(3);
+    if (clean.length > 15) clean = clean.startsWith("55") ? clean.slice(0, 13) : clean.slice(0, 11);
+    if (clean.length === 10 || clean.length === 11) clean = "55" + clean;
+
+    if (clean) {
+        add(`${clean}@s.whatsapp.net`);
+        if (clean.startsWith("55") && clean.length === 13 && clean[4] === "9") {
+            add(`${clean.slice(0, 4) + clean.slice(5)}@s.whatsapp.net`);
+        } else if (clean.startsWith("55") && clean.length === 12) {
+            add(`${clean.slice(0, 4) + "9" + clean.slice(4)}@s.whatsapp.net`);
+        }
+    }
+
+    return lista;
+}
+
+function extrairDetalheErroBaileys(err) {
+    if (!err) return "Erro desconhecido";
+    const partes = [];
+    if (err?.output?.statusCode) partes.push(`code=${err.output.statusCode}`);
+    if (err?.data?.tag) partes.push(`tag=${err.data.tag}`);
+    const stackLines = String(err.stack || "").split("\n").map(l => l.trim()).filter(l => l.startsWith("at "));
+    const origemRelevante = stackLines.find(l => !l.includes("assertNodeErrorFree") && !l.includes("node:internal")) || stackLines[0] || "";
+    if (origemRelevante) partes.push(origemRelevante.slice(0, 140));
+    return partes.join(" | ");
+}
+
 // 4. Enviar Mensagem de Texto
 app.post("/send-text", async (req, res) => {
     const { phone, jid: directJid, message } = req.body;
@@ -500,34 +589,44 @@ app.post("/send-text", async (req, res) => {
         return res.status(400).json({ sucesso: false, erro: "Telefone/JID e mensagem sao obrigatorios" });
     }
 
-    try {
-        const target = directJid || phone;
-        const jid = await resolverJidValido(target);
+    const target = directJid || phone;
+    let jidTentado = "";
+    let ultimoErro = null;
 
-        if (!jid) {
+    try {
+        const jidResolvido = await resolverJidValido(target);
+        const candidatos = gerarJidsCandidatos(target, jidResolvido);
+
+        if (candidatos.length === 0) {
             return res.status(400).json({ sucesso: false, erro: "Destinatário inválido" });
         }
 
-        // Pré-aquecimento da sessão de criptografia (silencioso)
-        try {
-            await sock.presenceSubscribe(jid);
-            await sock.sendPresenceUpdate("composing", jid);
-            await new Promise((r) => setTimeout(r, 300));
-            await sock.sendPresenceUpdate("paused", jid);
-        } catch (pErr) {}
+        let sent = null;
+        const msgStr = String(message);
 
-        let sent;
-        try {
-            sent = await sock.sendMessage(jid, { text: message, linkPreview: undefined });
-        } catch (sendErr) {
-            if (String(sendErr?.message || "").toLowerCase().includes("bad-request")) {
-                // Fallback direto com JID padrão sem preview caso o JID/preview tenha falhado
-                const digits = String(target).replace(/\D/g, "");
-                const fallbackJid = digits ? `${digits}@s.whatsapp.net` : jid;
-                sent = await sock.sendMessage(fallbackJid, { text: String(message) });
-            } else {
-                throw sendErr;
+        for (let idx = 0; idx < candidatos.length; idx++) {
+            const jid = candidatos[idx];
+            jidTentado = jid;
+            try {
+                // Só faz presenceSubscribe na primeira tentativa
+                if (idx === 0) {
+                    try {
+                        await sock.presenceSubscribe(jid);
+                    } catch (pErr) {}
+                }
+
+                // linkPreview: null desativa 100% o scraping automático de URLs no Baileys
+                sent = await sock.sendMessage(jid, { text: msgStr, linkPreview: null });
+                ultimoErro = null;
+                break;
+            } catch (sendErr) {
+                ultimoErro = sendErr;
+                console.error(`[FOXCELL] Falha ao enviar para ${jid} (tentativa ${idx + 1}/${candidatos.length}):`, sendErr?.message, extrairDetalheErroBaileys(sendErr));
             }
+        }
+
+        if (ultimoErro || !sent) {
+            throw ultimoErro || new Error("Falha desconhecida ao enviar mensagem");
         }
 
         if (sent && sent.key && sent.key.id) {
@@ -547,11 +646,19 @@ app.post("/send-text", async (req, res) => {
             }
         }
 
-        console.log(`[FOXCELL] Notificação/Mensagem enviada com sucesso para ${jid}`);
-        return res.json({ sucesso: true, mensagem: "Enviado com sucesso", jid });
+        console.log(`[FOXCELL] Notificação/Mensagem enviada com sucesso para ${jidTentado}`);
+        return res.json({ sucesso: true, mensagem: "Enviado com sucesso", jid: jidTentado });
     } catch (err) {
         console.error("[FOXCELL] Erro ao enviar mensagem:", err);
-        return res.status(500).json({ sucesso: false, erro: err.message });
+        return res.status(500).json({
+            sucesso: false,
+            erro: err?.message || "Erro interno",
+            detalhe: extrairDetalheErroBaileys(err),
+            jid_tentado: jidTentado,
+            versao_server: VERSAO_SERVER,
+            baileys_version: getBaileysInstalledVersion(),
+            wa_version: Array.isArray(waWebVersion) ? waWebVersion.join(".") : waWebVersion
+        });
     }
 });
 
@@ -567,11 +674,15 @@ app.post("/send-image", async (req, res) => {
         return res.status(400).json({ sucesso: false, erro: "Telefone/JID e imagem sao obrigatorios" });
     }
 
-    try {
-        const target = directJid || phone;
-        const jid = await resolverJidValido(target);
+    const target = directJid || phone;
+    let jidTentado = "";
+    let ultimoErro = null;
 
-        if (!jid) {
+    try {
+        const jidResolvido = await resolverJidValido(target);
+        const candidatos = gerarJidsCandidatos(target, jidResolvido);
+
+        if (candidatos.length === 0) {
             return res.status(400).json({ sucesso: false, erro: "Destinatário inválido" });
         }
 
@@ -586,17 +697,31 @@ app.post("/send-image", async (req, res) => {
             imageBuffer = Buffer.from(image, "base64");
         }
 
-        try {
-            await sock.presenceSubscribe(jid);
-            await sock.sendPresenceUpdate("composing", jid);
-            await new Promise((r) => setTimeout(r, 400));
-            await sock.sendPresenceUpdate("paused", jid);
-        } catch (pErr) {}
+        let sent = null;
+        for (let idx = 0; idx < candidatos.length; idx++) {
+            const jid = candidatos[idx];
+            jidTentado = jid;
+            try {
+                if (idx === 0) {
+                    try {
+                        await sock.presenceSubscribe(jid);
+                    } catch (pErr) {}
+                }
+                sent = await sock.sendMessage(jid, {
+                    image: imageBuffer,
+                    caption: caption || ""
+                });
+                ultimoErro = null;
+                break;
+            } catch (sendErr) {
+                ultimoErro = sendErr;
+                console.error(`[FOXCELL] Falha ao enviar imagem para ${jid} (tentativa ${idx + 1}/${candidatos.length}):`, sendErr?.message, extrairDetalheErroBaileys(sendErr));
+            }
+        }
 
-        const sent = await sock.sendMessage(jid, { 
-            image: imageBuffer, 
-            caption: caption || "" 
-        });
+        if (ultimoErro || !sent) {
+            throw ultimoErro || new Error("Falha desconhecida ao enviar imagem");
+        }
 
         if (sent && sent.key && sent.key.id) {
             botSentMessageIds.add(sent.key.id);
@@ -614,11 +739,19 @@ app.post("/send-image", async (req, res) => {
             }
         }
 
-        console.log(`[FOXCELL] Imagem enviada para ${jid}`);
-        return res.json({ sucesso: true, mensagem: "Imagem enviada com sucesso", jid });
+        console.log(`[FOXCELL] Imagem enviada para ${jidTentado}`);
+        return res.json({ sucesso: true, mensagem: "Imagem enviada com sucesso", jid: jidTentado });
     } catch (err) {
         console.error("[FOXCELL] Erro ao enviar imagem:", err);
-        return res.status(500).json({ sucesso: false, erro: err.message });
+        return res.status(500).json({
+            sucesso: false,
+            erro: err?.message || "Erro interno",
+            detalhe: extrairDetalheErroBaileys(err),
+            jid_tentado: jidTentado,
+            versao_server: VERSAO_SERVER,
+            baileys_version: getBaileysInstalledVersion(),
+            wa_version: Array.isArray(waWebVersion) ? waWebVersion.join(".") : waWebVersion
+        });
     }
 });
 
