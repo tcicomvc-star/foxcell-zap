@@ -211,7 +211,7 @@ async function iniciarWhatsApp() {
             },
             browser: Browsers.macOS("Desktop"),
             syncFullHistory: false,
-            generateHighQualityLinkPreview: true,
+            generateHighQualityLinkPreview: false,
             connectTimeoutMs: 60000,
             defaultQueryTimeoutMs: 0,
             keepAliveIntervalMs: 25000,
@@ -499,15 +499,27 @@ app.post("/send-text", async (req, res) => {
             return res.status(400).json({ sucesso: false, erro: "Destinatário inválido" });
         }
 
-        // Pré-aquecimento da sessão de criptografia
+        // Pré-aquecimento da sessão de criptografia (silencioso)
         try {
             await sock.presenceSubscribe(jid);
             await sock.sendPresenceUpdate("composing", jid);
-            await new Promise((r) => setTimeout(r, 400));
+            await new Promise((r) => setTimeout(r, 300));
             await sock.sendPresenceUpdate("paused", jid);
         } catch (pErr) {}
 
-        const sent = await sock.sendMessage(jid, { text: message });
+        let sent;
+        try {
+            sent = await sock.sendMessage(jid, { text: message, linkPreview: undefined });
+        } catch (sendErr) {
+            if (String(sendErr?.message || "").toLowerCase().includes("bad-request")) {
+                // Fallback direto com JID padrão sem preview caso o JID/preview tenha falhado
+                const digits = String(target).replace(/\D/g, "");
+                const fallbackJid = digits ? `${digits}@s.whatsapp.net` : jid;
+                sent = await sock.sendMessage(fallbackJid, { text: String(message) });
+            } else {
+                throw sendErr;
+            }
+        }
 
         if (sent && sent.key && sent.key.id) {
             // Registra para o robô saber que FOI ELE QUEM MANDOU e não o Alexandre
