@@ -153,7 +153,16 @@ async function resolverJidValido(numeroOuJid) {
     let clean = raw.replace(/\D/g, "");
     if (!clean) return null;
 
-    if (clean.length > 13) return `${clean}@lid`;
+    // Remove 0 à esquerda (ex: 085...) ou 0 após 55 (ex: 55085...)
+    while (clean.length > 11 && clean.startsWith("0")) {
+        clean = clean.slice(1);
+    }
+    if (clean.startsWith("550") && clean.length >= 13) {
+        clean = "55" + clean.slice(3);
+    }
+    if (clean.length > 15) {
+        clean = clean.startsWith("55") ? clean.slice(0, 13) : clean.slice(0, 11);
+    }
 
     if (clean.length === 10 || clean.length === 11) {
         clean = "55" + clean;
