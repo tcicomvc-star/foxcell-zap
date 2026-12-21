@@ -31,7 +31,7 @@ app.use(express.json({ limit: "50mb" }));
 app.use(express.urlencoded({ limit: "50mb", extended: true }));
 
 const PORT = process.env.PORT || 3000;
-const VERSAO_SERVER = "2.3.0-fix-assertsessions";
+const VERSAO_SERVER = "3.0.0-baileys-v7";
 const WEBHOOK_URL = process.env.WEBHOOK_URL || "https://www.avenda.online/sistema/api/whatsapp_ia.php";
 const AUTH_FOLDER = "./auth_info_baileys";
 
@@ -258,7 +258,7 @@ async function iniciarWhatsApp() {
                 if (key && key.id && recentMessagesStore.has(key.id)) {
                     return recentMessagesStore.get(key.id);
                 }
-                return proto.Message.fromObject({});
+                return undefined;
             }
         });
 
