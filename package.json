@@ -1,4 +1,4 @@
-﻿{
+{
   "name": "foxcell-zap-server",
   "version": "1.0.0",
   "description": "Microservico Gratuito de WhatsApp Web Baileys para FoxCell Assistencia Tecnica",
@@ -8,7 +8,7 @@
     "start": "node server.js"
   },
   "dependencies": {
-    "@whiskeysockets/baileys": "^6.7.8",
+    "@whiskeysockets/baileys": "^6.7.16",
     "axios": "^1.7.2",
     "cors": "^2.8.5",
     "dotenv": "^16.4.5",
