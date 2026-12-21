@@ -14,13 +14,24 @@ import pino from "pino";
 import fs from "fs";
 import path from "path";
 
+// Blindagem global contra queda do servidor (502 Bad Gateway no Render)
+// Erros internos de retry/assertSessions do Baileys em background não derrubam mais o processo Node
+process.on("unhandledRejection", (reason) => {
+    const msg = reason?.message || String(reason);
+    console.error("[FOXCELL] ⚠️ unhandledRejection capturado (servidor mantido online):", msg);
+});
+process.on("uncaughtException", (err) => {
+    const msg = err?.message || String(err);
+    console.error("[FOXCELL] ⚠️ uncaughtException capturado (servidor mantido online):", msg);
+});
+
 const app = express();
 app.use(cors());
 app.use(express.json({ limit: "50mb" }));
 app.use(express.urlencoded({ limit: "50mb", extended: true }));
 
 const PORT = process.env.PORT || 3000;
-const VERSAO_SERVER = "2.2.0-fix-badrequest";
+const VERSAO_SERVER = "2.3.0-fix-assertsessions";
 const WEBHOOK_URL = process.env.WEBHOOK_URL || "https://www.avenda.online/sistema/api/whatsapp_ia.php";
 const AUTH_FOLDER = "./auth_info_baileys";
 
